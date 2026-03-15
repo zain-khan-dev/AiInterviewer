@@ -140,7 +140,7 @@ GOOGLE_APPLICATION_CREDENTIALS=/path/to/service_account.json
 
 # App
 APP_ENV=development         # development | production
-DATABASE_URL=sqlite+aiosqlite:///./data/ai_interviewer.db
+DATABASE_URL=sqlite+aiosqlite:////home/zain/Desktop/projects/AIInterviewer/backend/data/ai_interviewer.db
 MAX_CONCURRENT_SESSIONS=5
 SESSION_TIMEOUT_SECONDS=3600
 ```
@@ -196,6 +196,7 @@ Single WebSocket connection per interview session. All real-time communication f
 **Client → Server message types:**
 ```json
 { "type": "audio_chunk", "data": "<base64 encoded PCM audio>" }
+{ "type": "silence_detected", "data": { "duration_ms": 1500 } }
 { "type": "canvas_update", "data": { ...excalidraw_elements_array } }
 { "type": "session_start", "data": {} }
 { "type": "session_end" }
@@ -338,16 +339,72 @@ Groups/Frames:
 ```
 Rule 1 — Silence gate:     Only invoke LLM after 1.5s of silence following speech
 Rule 2 — Canvas gate:      Canvas-only updates invoke LLM only after 5s of no speech
-Rule 3 — Interruption:     If client sends audio_chunk while AI audio is playing, 
-                            stop TTS immediately and re-invoke LLM
+Rule 3 — Interruption:     If client sends audio_chunk while AI audio is playing,
+                            stop TTS immediately and re-invoke LLM after user turn ends
 Rule 4 — Min interval:     Never invoke LLM more than once every 3 seconds
+Rule 5 — Fallback timer:   3-minute interval ONLY if neither silence nor canvas
+                            triggers have fired in that window (avoid metronome)
+Rule 6 — LLM scheduling:   LLM responses include a trigger schedule that adjusts
+                            min/max wait and whether canvas changes can trigger
+```
+
+**Turn-taking controller (required implementation detail):**
+```
+Use explicit controller states:
+LISTENING -> WAITING_FOR_END -> THINKING -> SPEAKING
+and INTERRUPTED as a transient state when user barges in.
+
+Required input signals:
+- VAD speaking state (from client audio stream)
+- silence_detected WS event
+- STT transcript events (partial/final)
+- ai_is_speaking playback state
+- last_llm_call_ts
+
+LLM trigger gates (all must pass):
+1) Content gate:
+   - New transcript since last AI turn must be meaningful
+   - Suggested minimum: >= 12 chars OR >= 3 words (implementation constant)
+2) End-of-turn gate:
+   - STT final received, OR silence_detected with no new speech for >= 1.5s
+3) Cooldown gate:
+   - now - last_llm_call_ts >= 3s
+4) Stability gate:
+   - No new transcript growth for 300-500ms before invocation
+5) Fallback gate (only if idle):
+   - No silence-triggered or canvas-triggered invocation for >= 180s
+   - Use as a safety net, never as primary cadence
+
+Interruption / barge-in behavior:
+- If user speech starts while ai_is_speaking == true:
+  - Stop TTS immediately
+  - Mark current AI turn interrupted
+  - Return to WAITING_FOR_END
+  - Invoke LLM only after end-of-turn gate passes again
+
+Canvas-only trigger policy:
+- Never invoke immediately on canvas update alone
+- Invoke only when:
+  - diff is non-empty, AND
+  - no speech for >= 5s, AND
+  - min-interval gate passes
+- Cancel pending canvas-trigger if speech resumes
+Fallback timer policy:
+- Maintain a rolling idle timer
+- Reset on any successful LLM invocation
+- Fire only if idle >= 180s and no active speech/canvas trigger is pending
+
+Anti-flap safeguards:
+- Ignore empty/noise-only turns
+- Keep all thresholds as named constants in orchestrator.py for tuning
 ```
 
 **LLM context object (sent on every invocation):**
 ```python
 {
     "state": current_state,
-    "transcript_history": [...],        # all utterances this session
+    "transcript_window": [...],         # last 5 exchanges only (user+ai pairs)
+    "transcript_summary": "...",        # 1-3 line summary of prior context
     "canvas_description": "...",        # latest parser output
     "canvas_diff": "...",               # what changed since last invocation
     "last_ai_utterance": "...",         # what AI said last
@@ -355,6 +412,24 @@ Rule 4 — Min interval:     Never invoke LLM more than once every 3 seconds
     "problem": { "id": "...", "title": "..." }
 }
 ```
+
+**Context budgeting rules (cost control):**
+- Never send full transcript history on each call.
+- Maintain a sliding window of the last 5 exchanges.
+- Maintain a compact summary of earlier dialogue (1-3 lines).
+- State-aware payload:
+  - In `CLARIFICATION`: include only current requirements + last 2 exchanges.
+  - In `DEEP_DIVE`: include only the current component under discussion + last 3 exchanges.
+  - Omit irrelevant state data whenever possible.
+
+**Quota + UX constraints (product surface):**
+- Default session targets:
+  - Option A: 45 minutes with 30 insight calls
+  - Option B: 30 minutes with 20 insight calls
+- Quota is shared between auto triggers and user-initiated clarifications.
+- Reserve 1 call for final summary unless user opts out.
+- First clarification can be free (grace token).
+- Allow user to pause auto insights for 5-10 minutes.
 
 ---
 
@@ -378,7 +453,7 @@ class GladiaSTTService:
 
 ### 3.7 Gemini LLM Service — `services/gemini.py`
 
-**Model:** `gemini-2.5-flash` (NOT gemini-pro, NOT gemini-1.5)  
+**Model:** `gemini-2.5-flash-lite` (NOT gemini-pro, NOT gemini-1.5)  
 **SDK:** `google-generativeai`  
 **Mode:** Non-streaming for interview responses (simpler, no partial TTS issues)
 
@@ -865,3 +940,8 @@ Step 23: frontend/app/page.tsx                — landing page (last)
 ---
 
 *End of spec. If any requirement is ambiguous, implement the simpler interpretation and add a TODO comment.*
+- LLM must append a `<trigger>` JSON block to each response to instruct scheduling.
+- Orchestrator must clamp trigger values:
+  - min_seconds >= 5
+  - max_seconds <= 300
+  - max_seconds >= min_seconds + 10

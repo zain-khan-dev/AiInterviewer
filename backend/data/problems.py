@@ -11,4 +11,10 @@ PROBLEMS = [
         "difficulty": "medium",
         "duration_minutes": 45,
     },
+    {
+        "id": "twitter_feed",
+        "title": "Design a Social Feed (Twitter)",
+        "difficulty": "hard",
+        "duration_minutes": 60,
+    },
 ]

@@ -2,29 +2,99 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import Canvas from "../../../components/Canvas";
-import { useAudioCapture } from "../../../hooks/useAudioCapture";
+import Canvas, { type CanvasElementLite } from "../../../components/Canvas";
+import { AudioCaptureController } from "../../../components/AudioCaptureController";
 import { useWebSocket } from "../../../hooks/useWebSocket";
-import { transcribeWithGladia } from "../../../lib/gladia";
+
+const CANVAS_DEBOUNCE_MS = 450;
+
+function fingerprintCanvas(elements: CanvasElementLite[]): string {
+  return elements
+    .map((element) => {
+      const id = typeof element.id === "string" ? element.id : "unknown";
+      const version = typeof element.version === "number" ? element.version : 0;
+      return `${id}:${version}`;
+    })
+    .sort()
+    .join("|");
+}
+
+function formatPausedUntil(iso: string | null): string {
+  if (!iso) return "Not paused";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Not paused";
+  if (date.getTime() < Date.now()) return "Not paused";
+  return date.toLocaleTimeString();
+}
 
 export default function InterviewPage() {
   const params = useParams<{ session_id: string }>();
   const sessionId = params.session_id;
-  const { isConnected, transcripts, error, sendJson, sendMessage } = useWebSocket(sessionId);
-  const { isRecording, error: audioError, startRecording, stopRecording } = useAudioCapture(
-    (chunk) => {
-      sendJson({ type: "audio_chunk", data: chunk });
+  const {
+    isConnected,
+    transcripts,
+    error,
+    quotaStatus,
+    quotaExhausted,
+    lastInvokeSkippedReason,
+    sendJson,
+  } = useWebSocket(sessionId);
+
+  const canvasTimerRef = useRef<number | null>(null);
+  const pendingCanvasRef = useRef<CanvasElementLite[]>([]);
+  const lastCanvasFingerprintRef = useRef("");
+
+  const sttMode = "browser";
+  const [recordingRequested, setRecordingRequested] = useState(false);
+  const [audioState, setAudioState] = useState<{ isRecording: boolean; isSpeaking: boolean; error: string | null }>({
+    isRecording: false,
+    isSpeaking: false,
+    error: null,
+  });
+
+  useEffect(() => {
+    if (!isConnected) return;
+    sendJson({ type: "session_start", data: {} });
+  }, [isConnected, sendJson]);
+
+  useEffect(() => {
+    return () => {
+      if (canvasTimerRef.current !== null) {
+        window.clearTimeout(canvasTimerRef.current);
+      }
+    };
+  }, []);
+
+  const onCanvasElementsChange = useCallback(
+    (elements: CanvasElementLite[]) => {
+      const nextFingerprint = fingerprintCanvas(elements);
+      if (nextFingerprint === lastCanvasFingerprintRef.current) {
+        return;
+      }
+
+      pendingCanvasRef.current = elements;
+      if (canvasTimerRef.current !== null) {
+        window.clearTimeout(canvasTimerRef.current);
+      }
+
+      canvasTimerRef.current = window.setTimeout(() => {
+        const latest = pendingCanvasRef.current;
+        const latestFingerprint = fingerprintCanvas(latest);
+        if (latestFingerprint === lastCanvasFingerprintRef.current) {
+          return;
+        }
+
+        lastCanvasFingerprintRef.current = latestFingerprint;
+        sendJson({ type: "canvas_update", data: latest });
+      }, CANVAS_DEBOUNCE_MS);
     },
+    [sendJson],
   );
-  const [isTranscribing, setIsTranscribing] = useState(false);
-  const [transcriptionError, setTranscriptionError] = useState<string | null>(null);
-  const [localTranscripts, setLocalTranscripts] = useState<string[]>([]);
-  const combinedTranscripts = [
-    ...transcripts.map((entry) => entry.data.text),
-    ...localTranscripts,
-  ];
+
+  const combinedTranscripts = useMemo(() => transcripts, [transcripts]);
+  const isLowQuota = quotaStatus.insight_quota_remaining > 0 && quotaStatus.insight_quota_remaining <= 5;
 
   return (
     <main
@@ -58,7 +128,7 @@ export default function InterviewPage() {
         }}
       >
         <div style={{ minHeight: 0 }}>
-          <Canvas />
+          <Canvas onElementsChange={onCanvasElementsChange} />
         </div>
 
         <aside
@@ -73,71 +143,116 @@ export default function InterviewPage() {
           <p style={{ color: "#475569", marginTop: 0 }}>
             WebSocket status: {isConnected ? "connected" : "disconnected"}
           </p>
+          <p style={{ color: "#475569", marginTop: 0 }}>
+            Mic state: {audioState.isRecording ? (audioState.isSpeaking ? "speaking" : "listening") : "idle"}
+          </p>
+          <p style={{ color: "#475569", marginTop: 0 }}>STT mode: {sttMode}</p>
+          <p style={{ color: "#475569", marginTop: 0 }}>
+            Insights: {quotaStatus.insight_quota_remaining}/{quotaStatus.insight_quota_total}
+          </p>
+          <p style={{ color: "#475569", marginTop: 0 }}>
+            Grace clarification: {quotaStatus.grace_clarifications_remaining}
+          </p>
+          <p style={{ color: "#475569", marginTop: 0 }}>
+            Auto paused until: {formatPausedUntil(quotaStatus.auto_insights_paused_until)}
+          </p>
+
+          {isLowQuota ? <p style={{ color: "#92400e" }}>Low quota warning: 5 or fewer insights left.</p> : null}
+          {quotaExhausted ? (
+            <p style={{ color: "#b91c1c" }}>Quota exhausted. Interview continues without AI assistance.</p>
+          ) : null}
+          {lastInvokeSkippedReason ? (
+            <p style={{ color: "#475569" }}>Last skipped reason: {lastInvokeSkippedReason}</p>
+          ) : null}
           {error ? <p style={{ color: "#b91c1c" }}>{error}</p> : null}
-          {audioError ? <p style={{ color: "#b91c1c" }}>{audioError}</p> : null}
-          {transcriptionError ? <p style={{ color: "#b91c1c" }}>{transcriptionError}</p> : null}
-          <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          {audioState.error ? <p style={{ color: "#b91c1c" }}>{audioState.error}</p> : null}
+
+          <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
             <button
-              onClick={() => startRecording()}
-              disabled={isRecording}
+              onClick={() => setRecordingRequested(true)}
+              disabled={audioState.isRecording}
               style={{
                 padding: "8px 12px",
                 borderRadius: 8,
                 border: "1px solid #cbd5e1",
-                background: isRecording ? "#e2e8f0" : "#0f172a",
-                color: isRecording ? "#475569" : "white",
-                cursor: isRecording ? "not-allowed" : "pointer",
+                background: audioState.isRecording ? "#e2e8f0" : "#0f172a",
+                color: audioState.isRecording ? "#475569" : "white",
+                cursor: audioState.isRecording ? "not-allowed" : "pointer",
               }}
             >
               Start Recording
             </button>
             <button
               onClick={() => {
-                const blob = stopRecording();
-                sendJson({ type: "audio_end" });
-                if (!blob) return;
-                setIsTranscribing(true);
-                setTranscriptionError(null);
-                transcribeWithGladia(blob)
-                  .then((result) => {
-                    if (result.text) {
-                      setLocalTranscripts((prev) => [...prev, result.text]);
-                    }
-                  })
-                  .catch(() => setTranscriptionError("Gladia transcription failed"))
-                  .finally(() => setIsTranscribing(false));
+                setRecordingRequested(false);
               }}
-              disabled={!isRecording}
+              disabled={!audioState.isRecording}
               style={{
                 padding: "8px 12px",
                 borderRadius: 8,
                 border: "1px solid #cbd5e1",
-                background: !isRecording ? "#e2e8f0" : "#f8fafc",
-                cursor: !isRecording ? "not-allowed" : "pointer",
+                background: !audioState.isRecording ? "#e2e8f0" : "#f8fafc",
+                cursor: !audioState.isRecording ? "not-allowed" : "pointer",
               }}
             >
-              {isTranscribing ? "Transcribing..." : "Stop Recording"}
+              Stop Recording
+            </button>
+            <button
+              onClick={() => {
+                if (quotaStatus.grace_clarifications_remaining <= 0 && !quotaExhausted) {
+                  const proceed = window.confirm("This clarification will use 1 insight. Continue?");
+                  if (!proceed) return;
+                }
+                sendJson({ type: "clarification_request", data: {} });
+              }}
+              disabled={quotaExhausted}
+              style={{
+                padding: "8px 12px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: quotaExhausted ? "#e2e8f0" : "#0ea5e9",
+                color: quotaExhausted ? "#475569" : "white",
+                cursor: quotaExhausted ? "not-allowed" : "pointer",
+              }}
+            >
+              Clarify (uses 1 insight)
+            </button>
+            <button
+              onClick={() => {
+                sendJson({ type: "pause_auto_insights", data: { minutes: 5 } });
+              }}
+              style={{
+                padding: "8px 12px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                cursor: "pointer",
+              }}
+            >
+              Pause Auto 5m
+            </button>
+            <button
+              onClick={() => {
+                sendJson({ type: "pause_auto_insights", data: { minutes: 10 } });
+              }}
+              style={{
+                padding: "8px 12px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                cursor: "pointer",
+              }}
+            >
+              Pause Auto 10m
             </button>
           </div>
-          <button
-            onClick={() => sendMessage("hello from client")}
-            style={{
-              marginTop: 8,
-              padding: "8px 12px",
-              borderRadius: 8,
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              cursor: "pointer",
-            }}
-          >
-            Send Test Message
-          </button>
+
           <div style={{ marginTop: 12 }}>
             <strong style={{ fontSize: 14 }}>Transcript</strong>
             <div
               style={{
                 marginTop: 6,
-                maxHeight: 160,
+                maxHeight: 220,
                 overflowY: "auto",
                 border: "1px solid #e2e8f0",
                 borderRadius: 8,
@@ -150,12 +265,12 @@ export default function InterviewPage() {
                   No transcript yet.
                 </p>
               ) : (
-                combinedTranscripts.map((text, index) => (
+                combinedTranscripts.map((entry, index) => (
                   <div
-                    key={`${text}-${index}`}
+                    key={`${entry.role}-${entry.text}-${index}`}
                     style={{
                       display: "flex",
-                      justifyContent: index % 2 === 0 ? "flex-start" : "flex-end",
+                      justifyContent: entry.role === "user" ? "flex-start" : "flex-end",
                       marginBottom: 6,
                     }}
                   >
@@ -164,12 +279,21 @@ export default function InterviewPage() {
                         maxWidth: "80%",
                         padding: "6px 10px",
                         borderRadius: 10,
-                        background: index % 2 === 0 ? "#e2e8f0" : "#1e293b",
-                        color: index % 2 === 0 ? "#0f172a" : "white",
+                        background: entry.role === "user" ? "#e2e8f0" : "#1e293b",
+                        color: entry.role === "user" ? "#0f172a" : "white",
                         fontSize: 13,
                       }}
                     >
-                      {text}
+                      {entry.text}
+                      {entry.role === "ai" ? (
+                        <div style={{ marginTop: 4, fontSize: 11, opacity: 0.8 }}>
+                          {entry.invocation_kind === "clarification"
+                            ? "Clarification"
+                            : entry.invocation_kind === "summary"
+                              ? "Summary"
+                              : "Auto insight"}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 ))
@@ -178,6 +302,23 @@ export default function InterviewPage() {
           </div>
         </aside>
       </section>
+
+      <AudioCaptureController
+        mode="browser"
+        isActive={recordingRequested}
+        onChunk={(chunk) => {
+          void chunk;
+        }}
+        onSilence={(durationMs) => {
+          void durationMs;
+        }}
+        onTranscript={(text, isFinal) => {
+          sendJson({ type: "browser_transcript", data: { text, is_final: isFinal } });
+        }}
+        onStateChange={(state) => {
+          setAudioState(state);
+        }}
+      />
 
       <footer
         style={{

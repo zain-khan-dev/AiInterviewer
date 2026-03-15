@@ -54,6 +54,7 @@ async def upload_audio_bytes(filename: str, content: bytes, content_type: str) -
     api_key = _get_api_key()
     print(f"[gladia] upload url: {UPLOAD_URL}")
     print(f"[gladia] api key present: {'yes' if api_key else 'no'}")
+    print(f"[gladia] upload start filename={filename} bytes={len(content)} content_type={content_type}")
     headers = {"x-gladia-key": api_key}
 
     async with httpx.AsyncClient(timeout=120) as client:
@@ -62,6 +63,7 @@ async def upload_audio_bytes(filename: str, content: bytes, content_type: str) -
             headers=headers,
             files={"audio": (filename, content, content_type)},
         )
+    print(f"[gladia] upload response status={response.status_code}")
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError:
@@ -69,11 +71,21 @@ async def upload_audio_bytes(filename: str, content: bytes, content_type: str) -
         print(f"[gladia] upload status={response.status_code} www-authenticate={www_auth}")
         print(f"[gladia] response body={response.text}")
         raise
-    return response.json()
+    payload = response.json()
+    print(f"[gladia] upload response keys={list(payload.keys())}")
+    print(f"[gladia] upload audio_url present={'yes' if payload.get('audio_url') else 'no'}")
+    return payload
 
 
-async def initiate_prerecorded(audio_url: str) -> dict[str, Any]:
+async def initiate_prerecorded(
+    audio_url: str,
+    *,
+    max_retries: int = 3,
+    base_backoff_seconds: float = 2.0,
+) -> dict[str, Any]:
     api_key = _get_api_key()
+    print(f"[gladia] pre-recorded init url={PRERECORDED_URL}")
+    print(f"[gladia] pre-recorded audio_url={audio_url}")
     headers = {
         "x-gladia-key": api_key,
         "Content-Type": "application/json",
@@ -87,14 +99,40 @@ async def initiate_prerecorded(audio_url: str) -> dict[str, Any]:
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-        response = await client.post(PRERECORDED_URL, headers=headers, json=payload)
-    response.raise_for_status()
-    return response.json()
+        attempt = 0
+        while True:
+            response = await client.post(PRERECORDED_URL, headers=headers, json=payload)
+            print(f"[gladia] pre-recorded init response status={response.status_code}")
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                wait_seconds = base_backoff_seconds * (2**attempt)
+                if retry_after:
+                    try:
+                        wait_seconds = float(retry_after)
+                    except ValueError:
+                        pass
+                print(
+                    f"[gladia] pre-recorded init rate limited retry_after={retry_after} wait_seconds={wait_seconds:.1f}"
+                )
+                attempt += 1
+                if attempt > max_retries:
+                    print(f"[gladia] pre-recorded init response body={response.text}")
+                    response.raise_for_status()
+                await asyncio.sleep(wait_seconds)
+                continue
+            if response.status_code >= 400:
+                print(f"[gladia] pre-recorded init response body={response.text}")
+            response.raise_for_status()
+            init_payload = response.json()
+            print(f"[gladia] pre-recorded init response keys={list(init_payload.keys())}")
+            print(f"[gladia] pre-recorded result_url present={'yes' if init_payload.get('result_url') else 'no'}")
+            return init_payload
 
 
 async def poll_result(result_url: str, *, max_wait_seconds: int = 60) -> dict[str, Any]:
     api_key = _get_api_key()
     headers = {"x-gladia-key": api_key}
+    print(f"[gladia] poll result url={result_url}")
 
     async with httpx.AsyncClient(timeout=120) as client:
         deadline = asyncio.get_event_loop().time() + max_wait_seconds
@@ -103,6 +141,7 @@ async def poll_result(result_url: str, *, max_wait_seconds: int = 60) -> dict[st
             response.raise_for_status()
             payload = response.json()
             status = payload.get("status")
+            print(f"[gladia] poll status={status}")
             if status in {"done", "error"}:
                 return payload
             if asyncio.get_event_loop().time() >= deadline:

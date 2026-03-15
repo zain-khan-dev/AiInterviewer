@@ -42,6 +42,15 @@ class SessionORM(Base):
     transcript_history: Mapped[list] = mapped_column(JSON, default=list)
     canvas_snapshots: Mapped[list] = mapped_column(JSON, default=list)
     rubric_scores: Mapped[dict] = mapped_column(JSON, default=dict)
+    duration_minutes: Mapped[int] = mapped_column(Integer, default=45)
+    insight_quota_total: Mapped[int] = mapped_column(Integer, default=30)
+    insight_quota_remaining: Mapped[int] = mapped_column(Integer, default=30)
+    reserved_summary_calls: Mapped[int] = mapped_column(Integer, default=1)
+    grace_clarifications_remaining: Mapped[int] = mapped_column(Integer, default=1)
+    auto_insights_paused_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_active_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -66,4 +75,35 @@ class ScorecardORM(Base):
     strengths: Mapped[list] = mapped_column(JSON, default=list)
     improvements: Mapped[list] = mapped_column(JSON, default=list)
     summary: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SessionEventORM(Base):
+    __tablename__ = "session_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        index=True,
+    )
+    seq: Mapped[int] = mapped_column(Integer)
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SessionCompactionORM(Base):
+    __tablename__ = "session_compactions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        index=True,
+    )
+    up_to_seq: Mapped[int] = mapped_column(Integer)
+    summary_text: Mapped[str] = mapped_column(Text)
+    summary_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    token_estimate: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

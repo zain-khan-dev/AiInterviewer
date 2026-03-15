@@ -12,7 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from core.models import ScorecardORM, SessionORM  # noqa: F401
+from core.models import ScorecardORM, SessionCompactionORM, SessionEventORM, SessionORM  # noqa: F401
 from db import Base, settings
 
 

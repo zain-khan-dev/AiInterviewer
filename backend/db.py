@@ -18,6 +18,12 @@ class Settings:
     database_url: str
     max_concurrent_sessions: int
     session_timeout_seconds: int
+    context_compaction_token_threshold: int
+    context_recent_events_limit: int
+    default_session_duration_minutes: int
+    default_insight_quota_total: int
+    default_reserved_summary_calls: int
+    default_grace_clarifications: int
 
 
 class Base(DeclarativeBase):
@@ -25,7 +31,10 @@ class Base(DeclarativeBase):
 
 
 def _default_sqlite_url() -> str:
-    return "sqlite+aiosqlite:///./data/ai_interviewer.db"
+    # Pin DB location to backend/data to avoid ambiguity when running from repo root.
+    backend_root = Path(__file__).resolve().parent
+    db_path = backend_root / "data" / "ai_interviewer.db"
+    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
 
 
 def get_settings() -> Settings:
@@ -34,6 +43,14 @@ def get_settings() -> Settings:
         database_url=os.getenv("DATABASE_URL", _default_sqlite_url()),
         max_concurrent_sessions=int(os.getenv("MAX_CONCURRENT_SESSIONS", "5")),
         session_timeout_seconds=int(os.getenv("SESSION_TIMEOUT_SECONDS", "3600")),
+        context_compaction_token_threshold=int(
+            os.getenv("CONTEXT_COMPACTION_TOKEN_THRESHOLD", "6000")
+        ),
+        context_recent_events_limit=int(os.getenv("CONTEXT_RECENT_EVENTS_LIMIT", "300")),
+        default_session_duration_minutes=int(os.getenv("DEFAULT_SESSION_DURATION_MINUTES", "45")),
+        default_insight_quota_total=int(os.getenv("DEFAULT_INSIGHT_QUOTA_TOTAL", "30")),
+        default_reserved_summary_calls=int(os.getenv("DEFAULT_RESERVED_SUMMARY_CALLS", "1")),
+        default_grace_clarifications=int(os.getenv("DEFAULT_GRACE_CLARIFICATIONS", "1")),
     )
 
 

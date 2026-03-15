@@ -4,6 +4,16 @@ import dynamic from "next/dynamic";
 import { useMemo } from "react";
 import "@excalidraw/excalidraw/index.css";
 
+export type CanvasElementLite = {
+  id?: string;
+  version?: number;
+  [key: string]: unknown;
+};
+
+type CanvasProps = {
+  onElementsChange?: (elements: CanvasElementLite[]) => void;
+};
+
 const Excalidraw = dynamic(
   async () => {
     const mod = await import("@excalidraw/excalidraw");
@@ -12,7 +22,7 @@ const Excalidraw = dynamic(
   { ssr: false },
 );
 
-export default function Canvas() {
+export default function Canvas({ onElementsChange }: CanvasProps) {
   const initialData = useMemo(
     () => ({
       appState: {
@@ -33,7 +43,13 @@ export default function Canvas() {
         background: "white",
       }}
     >
-      <Excalidraw initialData={initialData} />
+      <Excalidraw
+        initialData={initialData}
+        onChange={(elements) => {
+          const normalized = [...elements] as CanvasElementLite[];
+          onElementsChange?.(normalized);
+        }}
+      />
     </div>
   );
 }
